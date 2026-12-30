@@ -1,8 +1,14 @@
 from __future__ import annotations
 from typing import Optional, Dict, Any
-import requests, logging, re
+from pathlib import Path
+import logging, os, re
+
+from dotenv import load_dotenv
+from openai import OpenAI
 
 logger = logging.getLogger(__name__)
+
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 
 def _clean_reason_text(raw: str) -> str:
@@ -50,24 +56,40 @@ class LLMClient:
         "Return only ONE short explanatory sentence. "
     )
 
-    def __init__(self, base_url: str = "http://127.0.0.1:11434", model: str = "llama3.2:latest", timeout: int = 12):
-        self.base_url = base_url.rstrip("/")
-        self.model = model
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        model: Optional[str] = None,
+        timeout: int = 20,
+        base_url: Optional[str] = None,
+    ):
+        self.api_key = api_key or os.getenv("OPENAI_API_KEY", "")
+        self.model = (
+            model
+            or os.getenv("OPENAI_MODEL")
+            or os.getenv("TRIAGE_LLM_MODEL")
+            or "gpt-4o-mini"
+        )
         self.timeout = timeout
+        self.base_url = base_url or os.getenv("OPENAI_BASE_URL") or None
+
+        client_kwargs: Dict[str, Any] = {"timeout": self.timeout}
+        if self.api_key:
+            client_kwargs["api_key"] = self.api_key
+        if self.base_url:
+            client_kwargs["base_url"] = self.base_url
+        self.client = OpenAI(**client_kwargs) if self.api_key else None
 
     def is_alive(self) -> bool:
-        try:
-            r = requests.get(f"{self.base_url}/api/tags", timeout=1)
-            return r.status_code == 200
-        except Exception:
-            return False
+        return bool(self.api_key and self.client)
 
     def safe_reason(self, label: str, description: str, vitals: Dict[str, Any]) -> Optional[str]:
         """
-        Ask the local LLM for ONE concise sentence (≤22 words) explaining the chosen label.
-        Returns None if Ollama is unavailable or any error occurs.
+        Ask OpenAI for ONE concise sentence (≤22 words) explaining the chosen label.
+        Returns None if OpenAI is unavailable or any error occurs.
         """
         if not self.is_alive():
+            logger.warning("OPENAI_API_KEY is not set; skipping LLM reason")
             return None
 
         prompt = f"""
@@ -95,21 +117,16 @@ Vitals: {vitals}
 """.strip()
 
         try:
-            payload = {
-                "model": self.model,
-                "prompt": prompt,
-                "stream": False,
-                "options": {
-                    "temperature": 0.2,
-                    "top_p": 0.9,
-                    "repeat_penalty": 1.05,
-                    "num_predict": 64,
-                    "stop": ["\n\n", "Label:", "Description:", "Vitals:", "Reason:", "Examples:"],
-                },
-            }
-            r = requests.post(f"{self.base_url}/api/generate", json=payload, timeout=self.timeout)
-            r.raise_for_status()
-            raw = (r.json().get("response") or "").strip()
+            resp = self.client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": self.SYS_PROMPT},
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0.2,
+                max_tokens=64,
+            )
+            raw = (resp.choices[0].message.content or "").strip()
             cleaned = _clean_reason_text(raw)
             return cleaned or None
         except Exception as e:

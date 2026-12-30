@@ -117,7 +117,7 @@ export default function App() {
     <div className="min-h-screen bg-neutral-950 text-neutral-100">
       <header className="sticky top-0 z-10 border-b border-neutral-800 bg-neutral-950/80 backdrop-blur">
         <div className="mx-auto max-w-5xl px-4 py-4 flex items-center gap-3">
-          <div className="text-xl font-bold">🚑 Emergency Triage (Offline)</div>
+          <div className="text-xl font-bold">🚑 Emergency Triage</div>
           {health && (
             <span
               className={cx(
@@ -245,7 +245,7 @@ export default function App() {
       </main>
 
       <footer className="mx-auto max-w-5xl px-4 pb-8 text-xs text-neutral-400">
-        Built for the OpenAI Open Model Hackathon • Offline-first • Demo only
+        Built for the OpenAI Open Model Hackathon • Demo only
       </footer>
     </div>
   );
