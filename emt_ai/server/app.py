@@ -17,8 +17,8 @@ from scripts.start_engine import start_triage  # noqa: E402
 
 from server.llm_client import LLMClient  # noqa: E402
 
-app = FastAPI(title="Emergency Triage")
-llm = LLMClient()  # OpenAI model via OPENAI_MODEL (default: gpt-4o-mini)
+app = FastAPI(title="Emergency Triage (Offline)")
+llm = LLMClient()  # default backend = ollama; set LLM_BACKEND=openai to use OpenAI
 
 # CORS (for local UI)
 app.add_middleware(
@@ -70,7 +70,12 @@ ACTIONS = {
 
 @app.get("/health")
 def health():
-    return {"ok": True, "offline": False, "llm": "openai", "llm_ready": llm.is_alive()}
+    return {
+        "ok": True,
+        "offline": llm.backend != "openai",
+        "llm": llm.backend,
+        "llm_ready": llm.is_alive(),
+    }
 
 # Store last N cases in memory
 RECENT_CASES: List[dict] = []
@@ -105,13 +110,13 @@ def triage(inp: TriageIn):
         else "default"
     )
 
-    # build vitals dict and ask OpenAI for a short reason
+    # build vitals dict and ask the selected LLM for a short reason
     vitals_dict = {
         "resp_rate": v.resp_rate,
         "pulse": v.pulse,
         "cap_refill": v.cap_refill,
     }
-    llm_reason = llm.safe_reason(label, inp.description, vitals_dict)  # returns None if OpenAI is unavailable
+    llm_reason = llm.safe_reason(label, inp.description, vitals_dict)  # None if the LLM backend is down
     reason_text = llm_reason or f" {why}."            # fallback to rule reason
 
     # NEW: confidence from rule signal strength

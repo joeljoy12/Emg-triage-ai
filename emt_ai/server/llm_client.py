@@ -3,8 +3,8 @@ from typing import Optional, Dict, Any
 from pathlib import Path
 import logging, os, re
 
+import requests
 from dotenv import load_dotenv
-from openai import OpenAI
 
 logger = logging.getLogger(__name__)
 
@@ -58,41 +58,51 @@ class LLMClient:
 
     def __init__(
         self,
-        api_key: Optional[str] = None,
-        model: Optional[str] = None,
-        timeout: int = 20,
-        base_url: Optional[str] = None,
+        backend: Optional[str] = None,
+        timeout: Optional[int] = None,
     ):
-        self.api_key = api_key or os.getenv("OPENAI_API_KEY", "")
-        self.model = (
-            model
-            or os.getenv("OPENAI_MODEL")
-            or os.getenv("TRIAGE_LLM_MODEL")
-            or "gpt-4o-mini"
-        )
-        self.timeout = timeout
-        self.base_url = base_url or os.getenv("OPENAI_BASE_URL") or None
+        self.backend = (backend or os.getenv("LLM_BACKEND") or "ollama").strip().lower()
+        if self.backend not in {"ollama", "openai"}:
+            logger.warning("Unknown LLM_BACKEND=%s; using ollama", self.backend)
+            self.backend = "ollama"
 
-        client_kwargs: Dict[str, Any] = {"timeout": self.timeout}
-        if self.api_key:
-            client_kwargs["api_key"] = self.api_key
-        if self.base_url:
-            client_kwargs["base_url"] = self.base_url
-        self.client = OpenAI(**client_kwargs) if self.api_key else None
+        self.timeout = timeout or (20 if self.backend == "openai" else 12)
+
+        # Ollama (default, local)
+        self.ollama_base_url = (os.getenv("OLLAMA_BASE_URL") or "http://127.0.0.1:11434").rstrip("/")
+        self.ollama_model = os.getenv("OLLAMA_MODEL") or os.getenv("TRIAGE_LLM_MODEL") or "llama3.2:latest"
+
+        # OpenAI (optional)
+        self.openai_api_key = os.getenv("OPENAI_API_KEY", "")
+        self.openai_model = os.getenv("OPENAI_MODEL") or "gpt-4o-mini"
+        self.openai_base_url = os.getenv("OPENAI_BASE_URL") or None
+        self.openai_client = None
+        if self.backend == "openai" and self.openai_api_key:
+            from openai import OpenAI
+
+            client_kwargs: Dict[str, Any] = {
+                "api_key": self.openai_api_key,
+                "timeout": self.timeout,
+            }
+            if self.openai_base_url:
+                client_kwargs["base_url"] = self.openai_base_url
+            self.openai_client = OpenAI(**client_kwargs)
+
+    @property
+    def model(self) -> str:
+        return self.openai_model if self.backend == "openai" else self.ollama_model
 
     def is_alive(self) -> bool:
-        return bool(self.api_key and self.client)
+        if self.backend == "openai":
+            return bool(self.openai_api_key and self.openai_client)
+        try:
+            r = requests.get(f"{self.ollama_base_url}/api/tags", timeout=1)
+            return r.status_code == 200
+        except Exception:
+            return False
 
-    def safe_reason(self, label: str, description: str, vitals: Dict[str, Any]) -> Optional[str]:
-        """
-        Ask OpenAI for ONE concise sentence (≤22 words) explaining the chosen label.
-        Returns None if OpenAI is unavailable or any error occurs.
-        """
-        if not self.is_alive():
-            logger.warning("OPENAI_API_KEY is not set; skipping LLM reason")
-            return None
-
-        prompt = f"""
+    def _reason_prompt(self, label: str, description: str, vitals: Dict[str, Any]) -> str:
+        return f"""
 You are an emergency triage assistant. Use START triage and WHO Basic Emergency Care scope.
 Answer with ONE short, plain-English sentence (≤22 words) that explains WHY the chosen triage label fits.
 Do NOT output JSON, lists, bullets, or labels. Do NOT start with "Reason:".
@@ -116,19 +126,57 @@ Description: {description}
 Vitals: {vitals}
 """.strip()
 
+    def _ollama_reason(self, prompt: str) -> Optional[str]:
+        payload = {
+            "model": self.ollama_model,
+            "prompt": prompt,
+            "stream": False,
+            "options": {
+                "temperature": 0.2,
+                "top_p": 0.9,
+                "repeat_penalty": 1.05,
+                "num_predict": 64,
+                "stop": ["\n\n", "Label:", "Description:", "Vitals:", "Reason:", "Examples:"],
+            },
+        }
+        r = requests.post(f"{self.ollama_base_url}/api/generate", json=payload, timeout=self.timeout)
+        r.raise_for_status()
+        raw = (r.json().get("response") or "").strip()
+        cleaned = _clean_reason_text(raw)
+        return cleaned or None
+
+    def _openai_reason(self, prompt: str) -> Optional[str]:
+        resp = self.openai_client.chat.completions.create(
+            model=self.openai_model,
+            messages=[
+                {"role": "system", "content": self.SYS_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.2,
+            max_tokens=64,
+        )
+        raw = (resp.choices[0].message.content or "").strip()
+        cleaned = _clean_reason_text(raw)
+        return cleaned or None
+
+    def safe_reason(self, label: str, description: str, vitals: Dict[str, Any]) -> Optional[str]:
+        """
+        Ask the selected LLM for ONE concise sentence (≤22 words) explaining the chosen label.
+        Default backend is Ollama. OpenAI is used only when LLM_BACKEND=openai.
+        Returns None if the selected backend is unavailable or any error occurs.
+        """
+        if not self.is_alive():
+            if self.backend == "openai":
+                logger.warning("OpenAI is selected but OPENAI_API_KEY is missing; skipping LLM reason")
+            else:
+                logger.warning("Ollama is unavailable; skipping LLM reason")
+            return None
+
+        prompt = self._reason_prompt(label, description, vitals)
         try:
-            resp = self.client.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": self.SYS_PROMPT},
-                    {"role": "user", "content": prompt},
-                ],
-                temperature=0.2,
-                max_tokens=64,
-            )
-            raw = (resp.choices[0].message.content or "").strip()
-            cleaned = _clean_reason_text(raw)
-            return cleaned or None
+            if self.backend == "openai":
+                return self._openai_reason(prompt)
+            return self._ollama_reason(prompt)
         except Exception as e:
             logger.warning("LLMClient.safe_reason failed: %s", e)
             return None
