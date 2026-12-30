@@ -38,6 +38,14 @@ class Vitals(BaseModel):
 class TriageIn(BaseModel):
     description: str
     vitals: Optional[Vitals] = None
+    patient_name: Optional[str] = None
+    age: Optional[int] = None
+    case_id: Optional[int] = None
+
+class PatientIn(BaseModel):
+    description: Optional[str] = None
+    patient_name: Optional[str] = None
+    age: Optional[int] = None
 
 # ------------------ demo actions ------------------
 ACTIONS = {
@@ -79,6 +87,21 @@ def health():
 
 # Store last N cases in memory
 RECENT_CASES: List[dict] = []
+NEXT_CASE_ID = 1
+
+
+def _next_case_id() -> int:
+    global NEXT_CASE_ID
+    case_id = NEXT_CASE_ID
+    NEXT_CASE_ID += 1
+    return case_id
+
+
+def _remember(record: dict) -> dict:
+    RECENT_CASES.insert(0, record)
+    if len(RECENT_CASES) > 20:
+        RECENT_CASES.pop()
+    return record
 
 # ------------------ main triage endpoint ------------------
 # ------------------ main triage endpoint ------------------
@@ -122,22 +145,45 @@ def triage(inp: TriageIn):
     # NEW: confidence from rule signal strength
     conf = confidence_from_rule(why, v)
 
+    case_id = inp.case_id or _next_case_id()
     result = {
+        "id": case_id,
+        "patient_id": f"CASE-{str(case_id).zfill(4)}",
+        "patient_name": (inp.patient_name or "").strip() or "Anonymous",
+        "age": inp.age,
+        "description": inp.description,
         "triage_level": label,
         "actions": ACTIONS[label],
         "reasoning": reason_text,
         "disclaimer": "Support tool only; not a substitute for professional medical judgment.",
         "confidence": conf,
-        "ts": datetime.utcnow().isoformat(),   # NEW
-        "raw": inp.dict(),  # optional: store original input
-# optional: store original input
+        "status": "assessed",
+        "ts": datetime.utcnow().isoformat(),
+        "updated_ts": datetime.utcnow().isoformat(),
+        "raw": inp.dict(),
     }
 
-    RECENT_CASES.insert(0, result)
-    if len(RECENT_CASES) > 20:
-        RECENT_CASES.pop()
+    if inp.case_id:
+        RECENT_CASES[:] = [record for record in RECENT_CASES if record.get("id") != inp.case_id]
+    return _remember(result)
 
-    return result
+
+@app.post("/patients")
+def register_patient(inp: PatientIn):
+    case_id = _next_case_id()
+    now = datetime.utcnow().isoformat()
+    record = {
+        "id": case_id,
+        "patient_id": f"CASE-{str(case_id).zfill(4)}",
+        "patient_name": (inp.patient_name or "").strip() or "Anonymous",
+        "age": inp.age,
+        "description": inp.description or "",
+        "triage_level": None,
+        "status": "pending",
+        "ts": now,
+        "updated_ts": now,
+    }
+    return _remember(record)
 
 
 # ------------------ list recent cases ------------------
