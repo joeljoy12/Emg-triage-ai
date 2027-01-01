@@ -394,9 +394,9 @@ Contributions, suggestions, and technical feedback are welcome.
 
 Full-Stack Developer | React | Python | FastAPI | AI Integration
 
-GitHub: YOUR_GITHUB_PROFILE
+GitHub:https://github.com/joeljoy12
 
-LinkedIn: YOUR_LINKEDIN_PROFILE
+
 
 ---
 
